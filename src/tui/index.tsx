@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin/tui"
 import type { Context, PanelInput } from "@opencode/plugin/tui/context"
 import { createMemo, createSignal, For, Show } from "solid-js"
 import { TextAttributes } from "@opentui/core"
-import { counterfactualGain, readBridge, writeBridge } from "../bridge"
+import { readBridge, writeBridge } from "../bridge"
 import { validateBackendUrl } from "../pick"
 import type { BridgeDecision, BridgeState } from "../bridge"
 import type { Substitution, SubstitutionBrief } from "../tell"
@@ -46,8 +46,6 @@ import {
 const PLUGIN_ID = "jev-model-picker"
 const PANEL_NAME = `${PLUGIN_ID}.status`
 const SAVINGS_POLL_MS = 2000
-const BRIDGE_WRITE_DEBOUNCE_MS = 2000
-const ATTRIBUTION_WINDOW_MS = 30 * 60 * 1000
 const PICKER_PAGE_ROWS = 11
 
 /**
@@ -117,7 +115,6 @@ export default Plugin.define({
     // ---------------------------------------------------------------- state
 
     let bridge: BridgeState = readBridge()
-    const savedByTs = new Map<number, number>()
 
     // Most recent substitution across every decision — the budget toast names it.
     const [recentSub, setRecentSub] = createSignal<Substitution | null>(null)
@@ -150,10 +147,6 @@ export default Plugin.define({
       try {
         const fresh = readBridge()
         patch?.(fresh)
-        for (const decision of fresh.decisions) {
-          const saved = savedByTs.get(decision.ts)
-          if (saved !== undefined) decision.saved = saved
-        }
         writeBridge(fresh)
         bridge = readBridge()
         bump()
@@ -162,99 +155,15 @@ export default Plugin.define({
       }
     }
 
-    // --------------------------------------------------- savings accounting
-
-    /**
-     * Counterfactual savings: the tokens a family burned since the last
-     * measurement, priced at the lane's default model, minus what the family
-     * actually paid. Free picks cost ~$0 but their avoided cost is real.
-     * Accounting is global (per decision, by timestamp); what is DISPLAYED is
-     * scoped to the current session further below.
-     */
-    type FamilyUsage = { tokens: number; cost: number }
-    const familyUsage = new Map<string, FamilyUsage>()
-
-    const tokensFor = async (rootID: string): Promise<number> => {
-      let ids: string[] = []
-      try {
-        ids = data.session.family(rootID)
-      } catch {
-        return 0
-      }
-      await Promise.all(
-        ids.map((id) => Promise.resolve(data.session.message.sync(id)).catch(() => undefined)),
-      )
-      let total = 0
-      for (const id of ids) {
-        for (const message of data.session.message.list(id) ?? []) {
-          const tokens = (message as any)?.tokens
-          if (!tokens) continue
-          total += Number(tokens.input ?? 0) + Number(tokens.output ?? 0) + Number(tokens.reasoning ?? 0)
-        }
-      }
-      return total
-    }
-
-    const attribute = async () => {
-      const latest = new Map<string, BridgeDecision>()
-      const now = Date.now()
-      for (const decision of bridge.decisions) {
-        if (!decision.sessionID) continue
-        if (now - decision.ts > ATTRIBUTION_WINDOW_MS) continue
-        let root: string
-        try {
-          root = data.session.root(decision.sessionID)
-        } catch {
-          continue
-        }
-        const held = latest.get(root)
-        if (!held || decision.ts > held.ts) latest.set(root, decision)
-      }
-      let changed = false
-      for (const [root, decision] of latest) {
-        let cost = 0
-        try {
-          cost = data.session.cost(root) ?? 0
-        } catch {
-          continue
-        }
-        const tokens = await tokensFor(root)
-        const previous = familyUsage.get(root) ?? { tokens, cost }
-        familyUsage.set(root, { tokens, cost })
-        const gain = counterfactualGain(
-          tokens - previous.tokens,
-          decision.defaultPrice ?? 0,
-          cost - previous.cost,
-        )
-        if (gain <= 0) continue
-        savedByTs.set(decision.ts, (savedByTs.get(decision.ts) ?? 0) + gain)
-        changed = true
-      }
-      return changed
-    }
-
-    let lastWrite = 0
-    let attributing = false
-    const poll = async () => {
+    const poll = () => {
       refresh()
-      if (attributing) return
-      attributing = true
-      try {
-        const route = ui.router.current()
-        if (route.type === "session" && route.sessionID) {
-          maybeRefreshBudget(route.sessionID)
-        }
-        const changed = await attribute()
-        if (changed && Date.now() - lastWrite > BRIDGE_WRITE_DEBOUNCE_MS) {
-          lastWrite = Date.now()
-          commit()
-        }
-      } finally {
-        attributing = false
+      const route = ui.router.current()
+      if (route.type === "session" && route.sessionID) {
+        maybeRefreshBudget(route.sessionID)
       }
     }
 
-    const pollTimer = setInterval(() => void poll(), SAVINGS_POLL_MS)
+    const pollTimer = setInterval(poll, SAVINGS_POLL_MS)
 
     // ------------------------------------------------------- session scoping
 
@@ -280,7 +189,7 @@ export default Plugin.define({
         .sort((a, b) => b.ts - a.ts)
     }
 
-    const savedOf = (d: BridgeDecision) => savedByTs.get(d.ts) ?? d.saved ?? 0
+    const savedOf = (d: BridgeDecision) => d.saved ?? 0
     const savedFor = (sessionID: string | undefined): number =>
       decisionsFor(sessionID).reduce((sum, d) => sum + savedOf(d), 0)
 
@@ -521,70 +430,65 @@ export default Plugin.define({
         group: "JEV",
         palette: true as const,
         slash: { name: "jev-plan" },
-        run: async () => {
+        run: () => {
           const current = readBridge().settings?.budget as
             | Record<string, unknown>
             | undefined
-          const plan = await ui.dialog.prompt({
-            title: "Subscription plan",
-            description: "go · go-plus · go-teams — sets each model's monthly allowance",
-            placeholder: String(current?.plan ?? "go"),
-          })
-          if (plan === undefined) return
-          const planRaw = String(plan).trim()
-          const planValue = planRaw || String(current?.plan ?? "go")
-          if (!(PLAN_IDS as readonly string[]).includes(planValue)) {
-            ui.toast.show({
-              title: "JEV",
-              message: `unknown plan "${planValue}" — use: ${PLAN_IDS.join(", ")}`,
-              variant: "warning",
-            })
-            return
-          }
-          const floor = await ui.dialog.prompt({
-            title: "Floor (USD)",
-            description: "Skip models with less than this left — empty keeps current",
-            placeholder: String(current?.floorUsd ?? "0.5"),
-          })
-          if (floor === undefined) return
-          let floorUsd = current?.floorUsd
-          if (floor.trim()) {
-            const parsed = Number(floor.trim())
-            if (!Number.isFinite(parsed) || parsed < 0) {
-              ui.toast.show({
-                title: "JEV",
-                message: "invalid floor — enter a non-negative number",
-                variant: "warning",
-              })
-              return
-            }
-            floorUsd = parsed
-          }
-          const settings: Record<string, unknown> = {
-            ...readBridge().settings,
-            budget: {
-              ...current,
-              plan: planValue as (typeof PLAN_IDS)[number],
-              floorUsd,
-              floorPct: current?.floorPct,
-              windowAware: current?.windowAware,
-              capacityAware: current?.capacityAware,
-              minTasks: current?.minTasks,
-              enabled: current?.enabled,
-            },
-          }
-          commit((state) => {
-            state.settings = settings
-          })
-          const sub = recentSub()
-          const subInfo = sub
-            ? ` · substituted ${sub.from.slice(0, 15)} → ${sub.to.slice(0, 15)}`
-            : ""
-          ui.toast.show({
-            title: "JEV",
-            message: `budget: plan ${planValue} · floor $${floorUsd ?? "default"}${subInfo}`,
-            variant: "success",
-          })
+          const initialPlan = String(current?.plan ?? "go")
+          ui.dialog.show(
+            () => (
+              <PlanPicker
+                initial={initialPlan}
+                onSelect={async (planValue) => {
+                  ui.dialog.clear()
+                  const floor = await ui.dialog.prompt({
+                    title: "Floor (USD)",
+                    description: "Skip models with less than this left — empty keeps current",
+                    placeholder: String(current?.floorUsd ?? "0.5"),
+                  })
+                  if (floor === undefined) return
+                  let floorUsd = current?.floorUsd
+                  if (floor.trim()) {
+                    const parsed = Number(floor.trim())
+                    if (!Number.isFinite(parsed) || parsed < 0) {
+                      ui.toast.show({
+                        title: "JEV",
+                        message: "invalid floor — enter a non-negative number",
+                        variant: "warning",
+                      })
+                      return
+                    }
+                    floorUsd = parsed
+                  }
+                  const settings: Record<string, unknown> = {
+                    ...readBridge().settings,
+                    budget: {
+                      ...current,
+                      plan: planValue,
+                      floorUsd,
+                      floorPct: current?.floorPct,
+                      windowAware: current?.windowAware,
+                      capacityAware: current?.capacityAware,
+                      minTasks: current?.minTasks,
+                      enabled: current?.enabled,
+                    },
+                  }
+                  commit((state) => {
+                    state.settings = settings
+                  })
+                  const sub = recentSub()
+                  const subInfo = sub
+                    ? ` · substituted ${sub.from.slice(0, 15)} → ${sub.to.slice(0, 15)}`
+                    : ""
+                  ui.toast.show({
+                    title: "JEV",
+                    message: `budget: plan ${planValue} · floor $${floorUsd ?? "default"}${subInfo}`,
+                    variant: "success",
+                  })
+                }}
+              />
+            ),
+          )
         },
       },
       {
@@ -837,6 +741,52 @@ export default Plugin.define({
 
     // ------------------------------------------------------------- picker UI
 
+    function PlanPicker(props: {
+      initial: string
+      onSelect: (plan: (typeof PLAN_IDS)[number]) => void
+    }) {
+      const start = Math.max(0, PLAN_IDS.indexOf(props.initial as (typeof PLAN_IDS)[number]))
+      const [cursor, setCursor] = createSignal(start)
+      const move = (delta: number) =>
+        setCursor((i) => Math.max(0, Math.min(PLAN_IDS.length - 1, i + delta)))
+
+      keymap.layer(() => ({
+        mode: "global",
+        commands: [
+          { bind: "up", run: () => move(-1) },
+          { bind: "down", run: () => move(1) },
+          { bind: "return", run: () => props.onSelect(PLAN_IDS[cursor()]!) },
+          { bind: "escape", run: () => ui.dialog.clear() },
+        ],
+      }))
+
+      const theme = ctx.theme
+      const base = theme?.text?.base
+      const muted = theme?.text?.muted
+      const accent = theme?.hue?.accent?.[200] ?? base
+
+      return (
+        <box flexDirection="column" padding={1} gap={0}>
+          <text fg={base} attributes={TextAttributes.BOLD}>
+            Subscription plan
+          </text>
+          <For each={PLAN_IDS}>
+            {(plan, index) => {
+              const active = () => index() === cursor()
+              return (
+                <text fg={active() ? accent : base} attributes={active() ? TextAttributes.BOLD : undefined}>
+                  {`${active() ? "▸" : " "} ${plan}`}
+                </text>
+              )
+            }}
+          </For>
+          <text fg={muted} marginTop={1}>
+            ↑/↓ select · enter confirm · esc cancel
+          </text>
+        </box>
+      )
+    }
+
     function ModelPicker(props: {
       models: readonly Price[]
       selected: Set<string>
@@ -846,39 +796,49 @@ export default Plugin.define({
         | { kind: "provider"; provider: string; refs: string[] }
         | { kind: "model"; ref: string; provider: string; pricePerMTok: number }
 
-      const providers = [...new Set(props.models.map((p) => p.provider))].sort()
-      const ordered: Row[] = []
-      for (const provider of providers) {
-        const refs = props.models.filter((p) => p.provider === provider).map((p) => p.ref)
-        ordered.push({ kind: "provider", provider, refs })
-        for (const ref of refs) {
-          const entry = props.models.find((p) => p.ref === ref)!
-          ordered.push({ kind: "model", ref, provider, pricePerMTok: entry.pricePerMTok })
-        }
-      }
-
       const [cursor, setCursor] = createSignal(0)
       const [chosen, setChosen] = createSignal(new Set(props.selected))
       const [freeOnly, setFreeOnly] = createSignal(false)
+      const [filter, setFilter] = createSignal("")
       let beforeFreeOnly = new Set(props.selected)
       const freeRefs = props.models.filter((p) => p.pricePerMTok <= 0).map((p) => p.ref)
       const refWidth = Math.min(30, Math.max(...props.models.map((p) => p.ref.length)) + 1)
+
+      const ordered = createMemo<Row[]>(() => {
+        const q = filter().trim().toLowerCase()
+        const matching = q
+          ? props.models.filter(
+              (p) => p.ref.toLowerCase().includes(q) || p.provider.toLowerCase().includes(q),
+            )
+          : props.models
+        const providers = [...new Set(matching.map((p) => p.provider))].sort()
+        const rows: Row[] = []
+        for (const provider of providers) {
+          const entries = matching.filter((p) => p.provider === provider)
+          rows.push({ kind: "provider", provider, refs: entries.map((p) => p.ref) })
+          for (const entry of entries) {
+            rows.push({ kind: "model", ref: entry.ref, provider, pricePerMTok: entry.pricePerMTok })
+          }
+        }
+        return rows
+      })
+
       // A ref longer than the column is cut with an ellipsis, never allowed to
       // push the price off a medium dialog.
       const fitRef = (ref: string) =>
         ref.length > refWidth ? `${ref.slice(0, refWidth - 1)}…` : ref
-      const pages = () => Math.max(1, Math.ceil(ordered.length / PICKER_PAGE_ROWS))
+      const pages = () => Math.max(1, Math.ceil(ordered().length / PICKER_PAGE_ROWS))
       const page = () => Math.floor(cursor() / PICKER_PAGE_ROWS)
 
       const move = (delta: number) =>
-        setCursor((i) => Math.max(0, Math.min(ordered.length - 1, i + delta)))
+        setCursor((i) => Math.max(0, Math.min(Math.max(0, ordered().length - 1), i + delta)))
       const gotoPage = (delta: number) => {
         const next = Math.max(0, Math.min(pages() - 1, page() + delta))
         setCursor(next * PICKER_PAGE_ROWS)
       }
 
       const toggleRow = () => {
-        const row = ordered[cursor()]
+        const row = ordered()[cursor()]
         if (!row) return
         if (row.kind === "provider") {
           const toggleable = freeOnly()
@@ -920,6 +880,19 @@ export default Plugin.define({
           { bind: "right", run: () => gotoPage(1) },
           { bind: "space", run: toggleRow },
           {
+            bind: "/",
+            run: async () => {
+              const next = await ui.dialog.prompt({
+                title: "Filter models",
+                description: "Match model ID or provider (empty clears filter)",
+                placeholder: filter(),
+              })
+              if (next === undefined) return
+              setFilter(next.trim())
+              setCursor(0)
+            },
+          },
+          {
             bind: "f",
             run: () => {
               setFreeOnly((on) => {
@@ -950,7 +923,7 @@ export default Plugin.define({
       }))
 
       const visible = () =>
-        ordered
+        ordered()
           .slice(page() * PICKER_PAGE_ROWS, (page() + 1) * PICKER_PAGE_ROWS)
           .map((row, offset) => ({ row, index: page() * PICKER_PAGE_ROWS + offset }))
 
@@ -962,7 +935,7 @@ export default Plugin.define({
       return (
         <box flexDirection="column" padding={1} gap={0}>
           <text fg={base} attributes={TextAttributes.BOLD}>
-            {`Models JEV may consider — ${chosen().size}/${props.models.length}`}
+            {`Models JEV may consider — ${chosen().size}/${props.models.length}${filter() ? ` (filter: ${filter()})` : ""}`}
           </text>
           <For each={visible()}>
             {({ row, index }: { row: Row; index: number }) => {
@@ -986,7 +959,7 @@ export default Plugin.define({
             }}
           </For>
           <text fg={muted} marginTop={1}>
-            {`page ${page() + 1}/${pages()} ←/→ · space toggle · f free-only: ${freeOnly() ? "ON" : "OFF"} · a all/none`}
+            {`page ${page() + 1}/${pages()} ←/→ · / filter · space toggle · f free-only: ${freeOnly() ? "ON" : "OFF"} · a all/none`}
           </text>
           <text fg={muted}>enter save · esc cancel</text>
         </box>
