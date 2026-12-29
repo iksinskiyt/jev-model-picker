@@ -959,9 +959,9 @@ export default Plugin.define({
             }}
           </For>
           <text fg={muted} marginTop={1}>
-            {`page ${page() + 1}/${pages()} ←/→ · / filter · space toggle · f free-only: ${freeOnly() ? "ON" : "OFF"} · a all/none`}
+            {`page ${page() + 1}/${pages()} ←/→ · / filter · space toggle · f free: ${freeOnly() ? "ON" : "OFF"}`}
           </text>
-          <text fg={muted}>enter save · esc cancel</text>
+          <text fg={muted}>a all/none · enter save · esc cancel</text>
         </box>
       )
     }
