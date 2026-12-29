@@ -174,9 +174,11 @@ export const openrouterAdapter: ProviderAdapter = {
   label: "OpenRouter",
   readUsage: async (): Promise<UsageMap | undefined> => {
     try {
-      // Use globalThis.fetch which is available in bun/runtime environments.
+      const key = await getProviderKey("openrouter");
+      if (!key) return undefined;
       const resp = await globalThis.fetch("https://openrouter.ai/api/v1/key", {
-        headers: { Authorization: `Bearer ${await getProviderKey("openrouter")}` },
+        headers: { Authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(5000),
       });
       if (!resp.ok) return undefined;
       const data = (await resp.json()) as
@@ -288,6 +290,7 @@ export const githubCopilotAdapter: ProviderAdapter = {
       if (!token) return undefined;
       const resp = await globalThis.fetch("https://copilot.internal.github.com/copilot_internal/user", {
         headers: { Authorization: `token ${token}` },
+        signal: AbortSignal.timeout(5000),
       });
       if (!resp.ok) return undefined;
       const data = (await resp.json()) as {

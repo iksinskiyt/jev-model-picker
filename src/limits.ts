@@ -289,7 +289,10 @@ export function sessionDbPath(): string {
 }
 
 type Db = {
-  prepare: (sql: string) => { all: (...args: unknown[]) => unknown[] };
+  prepare: (sql: string) => {
+    all: (...args: unknown[]) => unknown[];
+    finalize?: () => void;
+  };
   close: () => void;
 };
 
@@ -335,9 +338,8 @@ export async function readUsageByModel(
         : now - FIVE_HOURS_MS;
 
   try {
-    const rows = db
-      .prepare(
-        `select model,
+    const stmt = db.prepare(
+      `select model,
                 sum(tokens_input) as tokens_input,
                 sum(tokens_output) as tokens_output,
                 sum(tokens_cache_read) as tokens_cache_read,
@@ -346,8 +348,9 @@ export async function readUsageByModel(
            from session_v2
           where model is not null and time_updated >= ?
           group by model`,
-      )
-      .all(since) as any[];
+    );
+    const rows = stmt.all(since) as any[];
+    stmt.finalize?.();
 
     const out: UsageMap = {};
     for (const row of rows ?? []) {

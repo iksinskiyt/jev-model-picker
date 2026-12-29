@@ -1,15 +1,17 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context, PanelInput } from "@opencode/plugin/tui/context"
-import { createSignal, For, Show, onCleanup, onMount } from "solid-js"
+import { createMemo, createSignal, For, Show } from "solid-js"
 import { TextAttributes } from "@opentui/core"
 import { counterfactualGain, readBridge, writeBridge } from "../bridge"
+import { validateBackendUrl } from "../pick"
 import type { BridgeDecision, BridgeState } from "../bridge"
 import type { Substitution, SubstitutionBrief } from "../tell"
 import {
+  briefCandidates,
   briefSubstitution,
   formatSubstitution,
-  summarizeSubstitutions,
+  probabilityBar,
   substitutionFromDecision,
 } from "../tell"
 import {
@@ -28,12 +30,14 @@ import {
  *   glyph on the left, bold "JEV" label, then the last delegated prompt of
  *   THIS session as a one-liner; live substitution tells under it as two
  *   rows that fit the ~40 column sidebar (the lane, then `from → to` with
- *   both model names cut to their distinguishing part), then a muted "saved"
- *   line. Glyphs follow OMO-Slim: braille spinner while working, ✦ star
- *   after a recent pick, • idle.
- * - session panel (right side): status + the last delegated prompt of this
- *   session, plus the complete untruncated substitution lines — the same
- *   ones /jev-sub lists and the transcript keeps.
+ *   both model names cut to their distinguishing part), the most recent pick
+ *   carrying a compact probability bar, then a muted "saved" line. Glyphs
+ *   follow OMO-Slim: braille spinner while working, ✦ star after a recent
+ *   pick, • idle.
+ * - session panel (right side): the operator readout — the last pick's
+ *   probability bar, margin, both full model refs and the reason, the full
+ *   prompt it answered, then this session's substitution history. /jev-sub
+ *   opens it too.
  *
  * Everything shown is scoped to the current session (its root family), and
  * the cost estimate is per session.
@@ -44,7 +48,6 @@ const PANEL_NAME = `${PLUGIN_ID}.status`
 const SAVINGS_POLL_MS = 2000
 const BRIDGE_WRITE_DEBOUNCE_MS = 2000
 const ATTRIBUTION_WINDOW_MS = 30 * 60 * 1000
-const WORKING_WINDOW_MS = 60 * 1000
 const PICKER_PAGE_ROWS = 11
 
 /**
@@ -55,9 +58,6 @@ const PICKER_PAGE_ROWS = 11
  */
 const SIDEBAR_WIDTH = 36
 
-// Braille activity frames, same set the OMO-Slim sidebar animates.
-const ACTIVITY_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠇", "⠉", "⠏"]
-const ACTIVITY_FRAME_MS = 80
 const STAR_GLYPH = "✦"
 const IDLE_GLYPH = "•"
 const RECENT_COLOR = "#60a5fa"
@@ -69,6 +69,11 @@ function clockTime(ts: number): string {
 /** One-line, whitespace-collapsed prompt for the sidebar row. */
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim()
+}
+
+/** Panel label column: `probability ` / `margin      ` — 12 columns. */
+function metaLine(label: string, value: string): string {
+  return `${label.padEnd(11)} ${value}`
 }
 
 type Price = { ref: string; provider: string; pricePerMTok: number }
@@ -114,9 +119,8 @@ export default Plugin.define({
     let bridge: BridgeState = readBridge()
     const savedByTs = new Map<number, number>()
 
-    // Track recent substitutions from bridge decisions
+    // Most recent substitution across every decision — the budget toast names it.
     const [recentSub, setRecentSub] = createSignal<Substitution | null>(null)
-    const [subHistory, setSubHistory] = createSignal<Substitution[]>([])
 
     const [version, setVersion] = createSignal(0)
     const bump = () => setVersion((v) => v + 1)
@@ -135,7 +139,6 @@ export default Plugin.define({
         const history = decisions
           .map((d) => substitutionFromDecision(d))
           .filter((s) => s.source !== "preset-kept") // keep only actual substitutions
-        setSubHistory(history)
         setRecentSub(history.length > 0 ? history[0] : null)
       } catch {
         // ignore
@@ -237,6 +240,10 @@ export default Plugin.define({
       if (attributing) return
       attributing = true
       try {
+        const route = ui.router.current()
+        if (route.type === "session" && route.sessionID) {
+          maybeRefreshBudget(route.sessionID)
+        }
         const changed = await attribute()
         if (changed && Date.now() - lastWrite > BRIDGE_WRITE_DEBOUNCE_MS) {
           lastWrite = Date.now()
@@ -247,10 +254,7 @@ export default Plugin.define({
       }
     }
 
-    onMount(() => {
-      const timer = setInterval(() => void poll(), SAVINGS_POLL_MS)
-      onCleanup(() => clearInterval(timer))
-    })
+    const pollTimer = setInterval(() => void poll(), SAVINGS_POLL_MS)
 
     // ------------------------------------------------------- session scoping
 
@@ -299,18 +303,31 @@ export default Plugin.define({
     }
 
     /**
+     * Compact probability readout for the sidebar's most recent pick:
+     * `████████░░ 82%`. Empty when the decision carries no probability.
+     */
+    const barLine = (sub: Substitution): string => {
+      const p = sub.probability
+      if (p === undefined || !Number.isFinite(p)) return ""
+      const clamped = Math.max(0, Math.min(1, p))
+      return `${probabilityBar(clamped, 10)} ${Math.round(clamped * 100)}%`
+    }
+
+    /**
      * One substitution as two rows that fit the sidebar column: the lane in
      * muted, then `from → to` in base — the answer to "which model replaced
-     * which" — with full refs left to the panel and /jev-sub. Either row
+     * which" — with full refs left to the panel. `showBar` appends the pick's
+     * probability bar to the lane row (most recent pick only). Either row
      * opens the panel, like the JEV header row. Never throws.
      */
-    const subRows = (sub: Substitution) => {
+    const subRows = (sub: Substitution, showBar = false) => {
       let brief: SubstitutionBrief
       try {
         brief = briefSubstitution(sub, SIDEBAR_WIDTH)
       } catch {
         brief = { laneLine: "· jev", modelLine: "  substitution", kept: false }
       }
+      const bar = showBar ? barLine(sub) : ""
       return (
         <box
           flexDirection="column"
@@ -319,9 +336,20 @@ export default Plugin.define({
             openPanel()
           }}
         >
-          <text fg={ctx.theme?.text?.muted} wrapMode="none" truncate flexShrink={0}>
-            {brief.laneLine}
-          </text>
+          <box flexDirection="row" gap={1} minWidth={0}>
+            <text fg={ctx.theme?.text?.muted} wrapMode="none" truncate flexShrink={1} minWidth={0}>
+              {brief.laneLine}
+            </text>
+            <Show when={bar}>
+              <text
+                fg={ctx.theme?.hue?.accent?.[200] ?? ctx.theme?.text?.base}
+                wrapMode="none"
+                flexShrink={0}
+              >
+                {bar}
+              </text>
+            </Show>
+          </box>
           <text fg={ctx.theme?.text?.base} wrapMode="none" truncate flexShrink={0}>
             {brief.modelLine}
           </text>
@@ -331,33 +359,14 @@ export default Plugin.define({
 
     // ------------------------------------------------------------ glyph logic
 
-    const [now, setNow] = createSignal(Date.now())
     const statusFor = (sessionID: string | undefined) => {
       if (!bridge.enabled) {
-        return { glyph: IDLE_GLYPH, color: undefined, label: "off", working: false }
+        return { glyph: IDLE_GLYPH, color: undefined, label: "off" }
       }
       const last = decisionsFor(sessionID)[0]
-      if (!last) return { glyph: IDLE_GLYPH, color: undefined, label: "ready", working: false }
-      if (now() - last.ts < WORKING_WINDOW_MS) {
-        return {
-          glyph: ACTIVITY_FRAMES[Math.floor(now() / ACTIVITY_FRAME_MS) % ACTIVITY_FRAMES.length]!,
-          color: ctx.theme?.text?.feedback?.success?.base,
-          label: "working",
-          working: true,
-        }
-      }
-      return { glyph: STAR_GLYPH, color: RECENT_COLOR, label: "picked", working: false }
+      if (!last) return { glyph: IDLE_GLYPH, color: undefined, label: "ready" }
+      return { glyph: STAR_GLYPH, color: RECENT_COLOR, label: "picked" }
     }
-
-    // Animate only while working, like the OMO-Slim sidebar does.
-    onMount(() => {
-      const timer = setInterval(() => {
-        const route = ui.router.current()
-        const sid = route.type === "session" ? route.sessionID : undefined
-        if (sid && statusFor(sid).working) setNow(Date.now())
-      }, ACTIVITY_FRAME_MS)
-      onCleanup(() => clearInterval(timer))
-    })
 
     // -------------------------------------------------------------- commands
 
@@ -374,7 +383,14 @@ export default Plugin.define({
 
     const openPanel = () => {
       const route = ui.router.current()
-      if (route.type !== "session") return false
+      if (route.type !== "session") {
+        ui.toast.show({
+          title: "JEV",
+          message: "open a session to view JEV status",
+          variant: "warning",
+        })
+        return false
+      }
       return ui.panel.open(PANEL_NAME)
     }
 
@@ -411,6 +427,14 @@ export default Plugin.define({
               models={prices}
               selected={allow()}
               onDone={(next) => {
+                if (next.size === 0) {
+                  ui.toast.show({
+                    title: "JEV",
+                    message: "select at least one model (or press esc to cancel)",
+                    variant: "warning",
+                  })
+                  return
+                }
                 commit((state) => {
                   state.settings = {
                     ...state.settings,
@@ -433,32 +457,57 @@ export default Plugin.define({
       {
         id: `${PLUGIN_ID}.link`,
         title: "JEV: link decision backend",
-        description: "Host System One URL, or a local openJEV endpoint",
+        description: "Link an HTTPS or localhost backend (type 'unlink' to remove)",
         group: "JEV",
         palette: true as const,
         slash: { name: "jev-link" },
         run: async () => {
-          const baseURL = await ui.dialog.prompt({
+          const current = readBridge().settings?.backend as
+            | { baseURL?: string; apiKeyEnv?: string; model?: string }
+            | undefined
+          const rawUrl = await ui.dialog.prompt({
             title: "Link JEV backend",
-            description: "Base URL ending in /v1 — hosted System One or local openJEV",
-            placeholder: "https://opencode.ai/inference/systemone/v1",
+            description: "HTTPS URL or http://localhost:... — type 'unlink' to clear",
+            placeholder: current?.baseURL ?? "https://opencode.ai/inference/systemone/v1",
           })
-          if (!baseURL) return
-          const apiKey = await ui.dialog.prompt({
-            title: "API key (optional)",
-            description: "Leave empty for keyless backends",
+          if (rawUrl === undefined) return
+          const trimmed = rawUrl.trim()
+          if (!trimmed) return
+          if (trimmed.toLowerCase() === "unlink" || trimmed.toLowerCase() === "clear") {
+            commit((state) => {
+              const { backend: _removed, ...rest } = state.settings
+              state.settings = rest
+            })
+            ui.toast.show({ title: "JEV", message: "backend unlinked", variant: "success" })
+            return
+          }
+          const baseURL = validateBackendUrl(trimmed)
+          if (!baseURL) {
+            ui.toast.show({
+              title: "JEV",
+              message: "invalid URL — use https:// or http://localhost",
+              variant: "warning",
+            })
+            return
+          }
+          const apiKeyEnv = await ui.dialog.prompt({
+            title: "API key env var (optional)",
+            description: "Env var name (e.g. TYPESAFE_API_KEY) — leave empty for keyless",
+            placeholder: current?.apiKeyEnv ?? "",
           })
+          if (apiKeyEnv === undefined) return
           const model = await ui.dialog.prompt({
             title: "Backend model (optional)",
-            placeholder: "jev-1.13-free",
+            placeholder: current?.model ?? "jev-1.13-free",
           })
+          if (model === undefined) return
           commit((state) => {
             state.settings = {
               ...state.settings,
               backend: {
                 baseURL,
-                apiKey: apiKey?.trim() || undefined,
-                model: model?.trim() || undefined,
+                apiKeyEnv: apiKeyEnv.trim() || undefined,
+                model: model.trim() || undefined,
               },
             }
           })
@@ -482,23 +531,41 @@ export default Plugin.define({
             placeholder: String(current?.plan ?? "go"),
           })
           if (plan === undefined) return
+          const planRaw = String(plan).trim()
+          const planValue = planRaw || String(current?.plan ?? "go")
+          if (!(PLAN_IDS as readonly string[]).includes(planValue)) {
+            ui.toast.show({
+              title: "JEV",
+              message: `unknown plan "${planValue}" — use: ${PLAN_IDS.join(", ")}`,
+              variant: "warning",
+            })
+            return
+          }
           const floor = await ui.dialog.prompt({
             title: "Floor (USD)",
-            description: "Skip models with less than this left — empty keeps the default",
+            description: "Skip models with less than this left — empty keeps current",
             placeholder: String(current?.floorUsd ?? "0.5"),
           })
-          const planRaw = String(plan).trim()
-          const planValue: (typeof PLAN_IDS)[number] = (
-            PLAN_IDS as readonly string[]
-          ).includes(planRaw)
-            ? (planRaw as (typeof PLAN_IDS)[number])
-            : "go"
+          if (floor === undefined) return
+          let floorUsd = current?.floorUsd
+          if (floor.trim()) {
+            const parsed = Number(floor.trim())
+            if (!Number.isFinite(parsed) || parsed < 0) {
+              ui.toast.show({
+                title: "JEV",
+                message: "invalid floor — enter a non-negative number",
+                variant: "warning",
+              })
+              return
+            }
+            floorUsd = parsed
+          }
           const settings: Record<string, unknown> = {
             ...readBridge().settings,
             budget: {
               ...current,
-              plan: planValue,
-              floorUsd: floor?.trim() ? Number(floor) : current?.floorUsd,
+              plan: planValue as (typeof PLAN_IDS)[number],
+              floorUsd,
               floorPct: current?.floorPct,
               windowAware: current?.windowAware,
               capacityAware: current?.capacityAware,
@@ -509,39 +576,21 @@ export default Plugin.define({
           commit((state) => {
             state.settings = settings
           })
-          // Build toast message with optional substitution tell
           const sub = recentSub()
           const subInfo = sub
             ? ` · substituted ${sub.from.slice(0, 15)} → ${sub.to.slice(0, 15)}`
             : ""
           ui.toast.show({
             title: "JEV",
-            message: `budget: plan ${settings.budget ? (settings.budget as any).plan : "?"} · floor $${(settings.budget as any).floorUsd ?? "default"}${subInfo}`,
+            message: `budget: plan ${planValue} · floor $${floorUsd ?? "default"}${subInfo}`,
             variant: "success",
           })
         },
       },
       {
-        id: `${PLUGIN_ID}.sub`,
-        title: "JEV: substitution history",
-        description: "List recent model substitutions with reasons",
-        group: "JEV",
-        palette: true as const,
-        slash: { name: "jev-sub" },
-        run: async () => {
-          const history = subHistory()
-          if (history.length === 0) {
-            ui.toast.show({ title: "JEV", message: "No substitutions recorded yet", variant: "info" })
-            return
-          }
-          const summary = summarizeSubstitutions(history)
-          ui.toast.show({ title: "JEV substitutions", message: summary, variant: "success" })
-        },
-      },
-      {
         id: `${PLUGIN_ID}.panel`,
         title: "JEV: status panel",
-        description: "Side panel: is JEV working, and the last delegated prompt",
+        description: "Open JEV status & substitution history for this session",
         group: "JEV",
         palette: true as const,
         slash: { name: "jev-panel" },
@@ -588,6 +637,13 @@ export default Plugin.define({
       }
     }
 
+    /** One cadence gate shared by sidebar and panel, so they never double-fetch. */
+    const maybeRefreshBudget = (sessionID: string): void => {
+      if (Date.now() - budgetAt <= SAVINGS_POLL_MS * 5) return
+      budgetAt = Date.now()
+      void refreshBudgetLine(sessionID)
+    }
+
     /**
      * One row, OpenCode sidebar style: glyph on the left, bold label, and the
      * last delegated prompt of THIS session as a one-liner; live substitution
@@ -599,24 +655,16 @@ export default Plugin.define({
       append: "sidebar.content",
       render: ({ sessionID }) => {
         void version()
-        void now()
         const theme = ctx.theme
         const base = theme?.text?.base
         const muted = theme?.text?.muted
         const s = statusFor(sessionID)
-        const saved = savedFor(sessionID)
         const picks = decisionsFor(sessionID)
         const last = picks[0]
-        const prompt = last?.task ? oneLine(last.task) : ""
-        const subs = subsFor(sessionID)
-        // Pin kept (a decline) must not look like a substitution — render the
-        // lane's own PIN KEPT line instead of going quiet.
+        const latestSub = subsFor(sessionID)[0]
         const kept =
-          picks.length > 0 && subs.length === 0 && last ? substitutionFromDecision(last) : undefined
-        if (picks.length > 0 && Date.now() - budgetAt > SAVINGS_POLL_MS * 5) {
-          budgetAt = Date.now()
-          void refreshBudgetLine(sessionID)
-        }
+          picks.length > 0 && !latestSub && last ? substitutionFromDecision(last) : undefined
+        const activeSub = latestSub ?? kept
         return (
           <box flexDirection="column">
             <box
@@ -634,22 +682,11 @@ export default Plugin.define({
               <text fg={base} wrapMode="none" truncate flexGrow={1} flexShrink={1} minWidth={0}>
                 <b>JEV</b>
                 <span style={{ fg: muted }}>
-                  {` ${s.label} · ${picks.length} picks${
-                    prompt ? ` · ${prompt}` : last ? ` · ${clockTime(last.ts)}` : ""
-                  }`}
+                  {` ${s.label}${picks.length > 0 ? ` · ${picks.length} picks` : ""}`}
                 </span>
               </text>
             </box>
-            {/* SUBSTITUTION TELLS — live reroutes in THIS session, lane then from → to */}
-            <For each={subs}>{(sub) => subRows(sub)}</For>
-            {/* Pin kept (a decline) must not look like a substitution — render it
-                as its own PIN KEPT row instead of going quiet. */}
-            <Show when={kept}>{(sub: Substitution) => subRows(sub)}</Show>
-            <Show when={saved > 0}>
-              <text fg={muted} wrapMode="none" truncate flexShrink={0}>
-                {`saved $${saved.toFixed(4)}`}
-              </text>
-            </Show>
+            <Show when={activeSub}>{(sub: () => Substitution) => subRows(sub(), true)}</Show>
             <Show when={budgetLine()}>
               <text fg={muted} wrapMode="none" truncate flexShrink={0}>
                 {budgetLine()}
@@ -661,8 +698,8 @@ export default Plugin.define({
     })
 
     /**
-     * Session panel: status only — is JEV working, did the last pick land,
-     * and the full prompt it answered (this session). No models, no bars.
+     * Session panel: the operator readout — reactive to bridge updates so it
+     * refreshes live while open.
      */
     function JevStatusPanel(props: { panel: PanelInput }) {
       const theme = ctx.theme
@@ -670,14 +707,25 @@ export default Plugin.define({
       const muted = theme?.text?.muted
       const accent = theme?.hue?.accent?.[200] ?? base
       const sid = props.panel.sessionID
-      const s = statusFor(sid)
-      const picks = decisionsFor(sid)
-      const last = picks[0]
-      const subs = subsFor(sid)
-      if (picks.length > 0 && Date.now() - budgetAt > SAVINGS_POLL_MS * 5) {
-        budgetAt = Date.now()
-        void refreshBudgetLine(sid)
-      }
+      const s = createMemo(() => {
+        void version()
+        return statusFor(sid)
+      })
+      const picks = createMemo(() => {
+        void version()
+        return decisionsFor(sid)
+      })
+      const last = createMemo(() => picks()[0])
+      const subs = createMemo(() => {
+        void version()
+        return subsFor(sid)
+      })
+      // The bar fills the panel's text width minus padding, the 12-column
+      // label, the gap and the widest percent ("100.0%").
+      const barWidth = Math.max(8, Math.min(32, Math.floor(props.panel.width ?? 60) - 22))
+      // Candidate rows carry a ref beside the bar, so they get the panel's
+      // full text width (padding is 1 on each side).
+      const candidateWidth = Math.max(24, Math.floor(props.panel.width ?? 60) - 2)
       keymap.layer(() => ({
         mode: "global",
         commands: [
@@ -692,31 +740,74 @@ export default Plugin.define({
       return (
         <box flexDirection="column" padding={1} gap={1}>
           <box flexDirection="row" gap={1} minWidth={0}>
-            <text flexShrink={0} width={2} style={{ fg: s.color ?? muted }}>
-              {s.glyph}
+            <text flexShrink={0} width={2} style={{ fg: s().color ?? muted }}>
+              {s().glyph}
             </text>
             <text fg={base} wrapMode="none" truncate flexGrow={1} flexShrink={1} minWidth={0}>
               <b>JEV</b>
-              <span style={{ fg: muted }}>{` ${s.label} · ${picks.length} picks this session`}</span>
+              <span style={{ fg: muted }}>{` ${s().label} · ${picks().length} picks this session`}</span>
             </text>
           </box>
-          <Show when={last} fallback={<text fg={muted}>no delegated tasks yet</text>}>
-            {(pick: () => BridgeDecision) => (
-              <>
-                <text fg={accent}>{`last pick ✓ ${clockTime(pick().ts)}`}</text>
-                <text fg={muted}>last prompt</text>
-                <text fg={base} wrapMode="word">
-                  {pick().task}
-                </text>
-              </>
-            )}
+          <Show when={last()} fallback={<text fg={muted}>no delegated tasks yet</text>}>
+            {(pick: () => BridgeDecision) => {
+              const d = pick()
+              const probability = Number.isFinite(d.probability) ? d.probability : 0
+              const clamped = Math.max(0, Math.min(1, probability))
+              const margin = Number.isFinite(d.margin) ? d.margin : 0
+              const changed = d.defaultModel !== undefined && d.model !== d.defaultModel
+              return (
+                <>
+                  <text fg={accent}>{`last pick ✓ ${clockTime(d.ts)}`}</text>
+                  <box flexDirection="row" gap={1} minWidth={0}>
+                    <text fg={muted} flexShrink={0}>
+                      probability
+                    </text>
+                    <text fg={accent} wrapMode="none" truncate flexShrink={1} minWidth={0}>
+                      {`${probabilityBar(clamped, barWidth)} ${(clamped * 100).toFixed(1)}%`}
+                    </text>
+                  </box>
+                  <text fg={muted} wrapMode="none" truncate>
+                    {metaLine("margin", `${margin.toFixed(2)} · ${d.lane}`)}
+                  </text>
+                  <text fg={base} wrapMode="word">
+                    {metaLine("models", changed ? `${d.defaultModel} → ${d.model}` : `PIN KEPT ${d.model}`)}
+                  </text>
+                  <text fg={muted} wrapMode="word">
+                    {metaLine("reason", d.reason)}
+                  </text>
+                  {/* Per-choice bars: the decision's top candidates, scores
+                      normalized across the snapshot, winner marked. */}
+                  <Show when={d.candidates?.length}>
+                    <box flexDirection="column">
+                      <text fg={muted}>candidates</text>
+                      <For each={briefCandidates(d.candidates, candidateWidth)}>
+                        {(row) => (
+                          <text
+                            fg={row.picked ? accent : base}
+                            attributes={row.picked ? TextAttributes.BOLD : undefined}
+                            wrapMode="none"
+                            truncate
+                          >
+                            {row.line}
+                          </text>
+                        )}
+                      </For>
+                    </box>
+                  </Show>
+                  <text fg={muted}>last prompt</text>
+                  <text fg={base} wrapMode="word">
+                    {d.task}
+                  </text>
+                </>
+              )
+            }}
           </Show>
           {/* The sidebar names both models in short; the full refs and the
               reason live here, wrapped so nothing is cut off. */}
-          <Show when={subs.length > 0}>
+          <Show when={subs().length > 0}>
             <box flexDirection="column">
               <text fg={muted}>substitutions this session</text>
-              <For each={subs}>
+              <For each={subs()}>
                 {(sub) => (
                   <text fg={muted} wrapMode="word">
                     {formatSubstitution(sub)}
@@ -725,15 +816,12 @@ export default Plugin.define({
               </For>
             </box>
           </Show>
-          <text fg={accent} attributes={TextAttributes.BOLD}>
-            {`saved $${savedFor(sid).toFixed(4)}`}
-          </text>
           <Show when={budgetLine()}>
             <text fg={muted} wrapMode="none" truncate>
               {budgetLine()}
             </text>
           </Show>
-          <text fg={muted}>esc close · full model refs: /jev-sub</text>
+          <text fg={muted}>esc close</text>
         </box>
       )
     }
@@ -775,6 +863,10 @@ export default Plugin.define({
       let beforeFreeOnly = new Set(props.selected)
       const freeRefs = props.models.filter((p) => p.pricePerMTok <= 0).map((p) => p.ref)
       const refWidth = Math.min(30, Math.max(...props.models.map((p) => p.ref.length)) + 1)
+      // A ref longer than the column is cut with an ellipsis, never allowed to
+      // push the price off a medium dialog.
+      const fitRef = (ref: string) =>
+        ref.length > refWidth ? `${ref.slice(0, refWidth - 1)}…` : ref
       const pages = () => Math.max(1, Math.ceil(ordered.length / PICKER_PAGE_ROWS))
       const page = () => Math.floor(cursor() / PICKER_PAGE_ROWS)
 
@@ -789,10 +881,17 @@ export default Plugin.define({
         const row = ordered[cursor()]
         if (!row) return
         if (row.kind === "provider") {
+          const toggleable = freeOnly()
+            ? row.refs.filter((ref) => freeRefs.includes(ref))
+            : row.refs
+          if (toggleable.length === 0) {
+            ui.toast.show({ title: "JEV", message: "free-only is ON — no free models in this provider", variant: "warning" })
+            return
+          }
           setChosen((prev) => {
             const next = new Set(prev)
-            const allOn = row.refs.every((ref) => next.has(ref))
-            for (const ref of row.refs) {
+            const allOn = toggleable.every((ref) => next.has(ref))
+            for (const ref of toggleable) {
               if (allOn) next.delete(ref)
               else next.add(ref)
             }
@@ -837,10 +936,11 @@ export default Plugin.define({
           {
             bind: "a",
             run: () => {
+              const pool = freeOnly() ? freeRefs : props.models.map((p) => p.ref)
               setChosen((prev) =>
-                prev.size === props.models.length
+                pool.every((ref) => prev.has(ref))
                   ? new Set<string>()
-                  : new Set(props.models.map((p) => p.ref)),
+                  : new Set(pool),
               )
             },
           },
@@ -868,18 +968,19 @@ export default Plugin.define({
             {({ row, index }: { row: Row; index: number }) => {
               const active = index === cursor()
               const fg = active ? accent : base
+              const caret = active ? "▸" : " "
               if (row.kind === "provider") {
                 const count = row.refs.filter((ref) => chosen().has(ref)).length
                 return (
                   <text fg={fg} attributes={TextAttributes.BOLD}>
-                    {`▾ ${row.provider.padEnd(refWidth)} ${count}/${row.refs.length}`}
+                    {`${caret} ▾ ${row.provider.padEnd(refWidth)} ${count}/${row.refs.length}`}
                   </text>
                 )
               }
               const mark = chosen().has(row.ref) ? "[x]" : "[ ]"
               return (
                 <text fg={fg}>
-                  {`  ${mark} ${row.ref.padEnd(refWidth)} ${priceLabel(row.pricePerMTok).padStart(11)}`}
+                  {`${caret}   ${mark} ${fitRef(row.ref).padEnd(refWidth)} ${priceLabel(row.pricePerMTok).padStart(11)}`}
                 </text>
               )
             }}
@@ -892,6 +993,8 @@ export default Plugin.define({
       )
     }
 
-    return () => {}
+    return () => {
+      clearInterval(pollTimer)
+    }
   },
 })

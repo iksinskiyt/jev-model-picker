@@ -60,7 +60,7 @@ function info(
 /** Windows keeps the sqlite handle alive for a moment after close(). */
 function dropDb(path: string): void {
   try {
-    rmSync(path, { force: true, maxRetries: 6, retryDelay: 100 });
+    rmSync(path, { force: true });
   } catch {
     // best-effort cleanup of a temp file
   }
@@ -102,6 +102,7 @@ function makeDb(rows: Array<Record<string, unknown>>): string {
       Number(row.time_updated ?? 0),
     );
   }
+  stmt.finalize();
   db.close();
   return path;
 }

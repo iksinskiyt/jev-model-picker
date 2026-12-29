@@ -75,9 +75,29 @@ export function buildQuestions(
 }
 
 /**
- * The picker runtime: catalog + policy + backends + cache + decision log.
- * `pick()` never throws; undefined means "keep the lane's pinned model".
+ * Validate a user-supplied backend baseURL: allow https:// anywhere, or
+ * http:// strictly on loopback (localhost / 127.0.0.1 / [::1]) for local
+ * openJEV instances. Returns normalized URL or undefined if rejected.
  */
+export function validateBackendUrl(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") return trimmed;
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]")
+    ) {
+      return trimmed;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
 /**
  * Minimum confidence before Jev will override a healthy lane pin.
  *
@@ -427,6 +447,24 @@ export class PickerRuntime {
       errors.push(`picker: ${(e as Error)?.message ?? String(e)}`);
     }
 
+      // Deterministic guardrail: if the lane's pin is exhausted/withheld and
+      // no backend produced a pick, fall back to the top healthy candidate.
+      if (!pick && pin && offered.length > 0) {
+        const pinExhausted =
+          budgetSkipped.includes(pin) ||
+          candidates.some((c) => c.ref === pin && c.budget?.exhausted);
+        if (pinExhausted && offered[0] && offered[0].ref !== pin) {
+          pick = {
+            ref: offered[0].ref,
+            probability: 1,
+            margin: 1,
+            reason: `guardrail: ${pin} budget exhausted`,
+            backend: "guardrail:budget",
+            latencyMs: 0,
+          };
+        }
+      }
+
     // --- Confidence floor -------------------------------------------------
     // A low-confidence pick is not evidence, it is noise, and the cost of a
     // noisy substitution is a whole delegated task running on the wrong model.
@@ -452,6 +490,17 @@ export class PickerRuntime {
       }
     }
 
+    // Keep the top contenders so the TUI can draw per-decision bars. Numbers
+    // only, capped at 5: the bridge stores up to 200 decisions.
+    const chosen = pick;
+    if (chosen) {
+      chosen.candidates = offered.slice(0, 5).map((c) => ({
+        ref: c.ref,
+        score: Math.round((c.score ?? 0) * 100) / 100,
+        picked: c.ref === chosen.ref,
+      }));
+    }
+
     this.cache.set(cacheKey, { t: Date.now(), pick });
     await logDecision(this.ctx, cfg.logDecisions, {
       ts: new Date().toISOString(),
@@ -471,16 +520,21 @@ export class PickerRuntime {
    * is set (hosted URL or a local openJEV endpoint).
    */
   private backends(
-    linked?: { baseURL?: string; apiKey?: string; model?: string },
+    linked?: { baseURL?: string; apiKey?: string; apiKeyEnv?: string; model?: string },
   ): (typeof this.cfg.backends)[number][] {
     const configured = [...this.cfg.backends];
-    const baseURL = linked?.baseURL?.trim();
+    const baseURL = validateBackendUrl(linked?.baseURL);
     if (!baseURL) return configured;
+    const envName = linked?.apiKeyEnv?.trim();
+    const apiKey =
+      (envName ? process.env[envName]?.trim() : undefined) ||
+      linked?.apiKey?.trim() ||
+      undefined;
     const chatBackend: ChatBackendConfig = {
       kind: "chat",
       baseURL,
       model: linked?.model?.trim() || this.cfg.backends[0]?.model || "jev-1.13-free",
-      apiKey: linked?.apiKey?.trim() || undefined,
+      apiKey,
       timeoutMs: this.cfg.backends[0]?.timeoutMs ?? 6000,
       maxTokens: 2048,
       jsonMode: true,

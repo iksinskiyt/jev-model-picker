@@ -1,19 +1,30 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { digestTask } from "./digest";
 
 /**
  * Shared bridge state between the server plugin and the TUI plugin.
  *
  * The server records every JEV pick here (with probability, margin, the lane's
  * default model and the price ratio picked/default). The TUI reads it, watches
- * for changes, renders probability bars in the sidebar/session panel, and
- * accumulates a "saved" estimate by attributing family cost deltas.
+ * for changes, renders the sidebar tell, the status panel (probability bar,
+ * margin, full refs, reason) and the savings lines, and accumulates a "saved"
+ * estimate by attributing family cost deltas. The transcript footer carries its
+ * own bar per delegation (src/hook.ts).
  *
  * Deliberately not the plugin `storage` domain: the server and TUI hosts are
  * separate processes with separate storage namespaces, but both can read a
  * plain file.
  */
+
+/** One contender in a decision's candidate ranking — numbers only, no prompt text. */
+export type BridgeCandidate = {
+  ref: string;
+  /** Evidence-based rank score (higher = better). */
+  score: number;
+  picked: boolean;
+};
 
 export type BridgeDecision = {
   ts: number;
@@ -34,11 +45,8 @@ export type BridgeDecision = {
   defaultPrice: number;
   /** Accumulated savings estimate (USD), filled by the TUI. */
   saved?: number;
-  /**
-   * Pre-rendered substitution tell ("which model replaced which, and why"),
-   * stored so the TUI and `/jev-sub` show the same wording the transcript got.
-   */
-  tell?: string;
+  /** Top 5 contenders for this decision, for the TUI's candidate bars. */
+  candidates?: BridgeCandidate[];
 };
 
 export type BridgeState = {
@@ -89,17 +97,30 @@ export function readBridge(): BridgeState {
   }
 }
 
-/** Atomic write with a bumped revision counter. */
+/** Strip plaintext secrets from settings before writing to disk. */
+function sanitizeSettings(settings: Record<string, unknown>): Record<string, unknown> {
+  if (!settings || typeof settings !== "object") return {};
+  const backend = settings.backend;
+  if (backend && typeof backend === "object" && "apiKey" in backend) {
+    const { apiKey: _dropped, ...rest } = backend as Record<string, unknown>;
+    return { ...settings, backend: rest };
+  }
+  return settings;
+}
+
+/** Atomic write with a bumped revision counter and owner-only permissions. */
 export function writeBridge(state: BridgeState): void {
   try {
     const dir = bridgeDirectory();
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = bridgeFile();
     const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(
-      tmp,
-      JSON.stringify({ ...state, rev: Math.max(state.rev ?? 0, 0) + 1 }, null, 2),
-    );
+    const next = {
+      ...state,
+      settings: sanitizeSettings(state.settings),
+      rev: Math.max(state.rev ?? 0, 0) + 1,
+    };
+    writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
     renameSync(tmp, file);
     state.rev = (state.rev ?? 0) + 1;
   } catch {
@@ -110,7 +131,11 @@ export function writeBridge(state: BridgeState): void {
 export function recordDecisionToBridge(decision: BridgeDecision): void {
   try {
     const state = readBridge();
-    state.decisions.unshift(decision);
+    const redacted: BridgeDecision = {
+      ...decision,
+      task: decision.task ? digestTask(decision.task, 500) : decision.task,
+    };
+    state.decisions.unshift(redacted);
     if (state.decisions.length > MAX_DECISIONS) {
       state.decisions.length = MAX_DECISIONS;
     }

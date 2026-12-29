@@ -98,7 +98,7 @@ export async function registerSessionInterceptor(
         task: entry.pick?.reason ?? `(session) ${entry.lane}`,
         pickedPrice: 0,
         defaultPrice: 0,
-        tell,
+        candidates: entry.pick?.candidates,
       });
       // Also surface it on the host log, because the session layer has no
       // transcript of its own to append a footer to.
@@ -221,14 +221,14 @@ export async function registerSessionInterceptor(
       }
 
       if (typeof switchModel !== "function") {
-        remember(sessionID, { ts: Date.now(), model: pick.ref, pin, source: "jev" });
+        // Without switchModel the child stays on its pin — never log a fake substitution.
+        remember(sessionID, { ts: Date.now(), model: pin ?? "", pin, source: "preset" });
         record({
           sessionID,
           lane: agent,
-          model: pick.ref,
+          model: pin ?? "",
           pin,
-          source: "jev",
-          pick,
+          source: "preset",
         });
         return;
       }

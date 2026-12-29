@@ -93,6 +93,68 @@ test("recordDecisionToBridge keeps enabled/settings written before it", () => {
   expect(read.decisions.length).toBe(1);
 });
 
+test("recordDecisionToBridge keeps the per-decision candidate snapshot", () => {
+  recordDecisionToBridge({
+    ts: 4,
+    sessionID: "ses_d",
+    model: "opencode/b",
+    probability: 0.7,
+    margin: 0.3,
+    reason: "ranked",
+    backend: "systemone",
+    lane: "fixer",
+    task: "d",
+    pickedPrice: 0,
+    defaultPrice: 6,
+    candidates: [
+      { ref: "opencode/b", score: 9.5, picked: true },
+      { ref: "opencode/a", score: 7.25, picked: false },
+    ],
+  });
+  const read = readBridge();
+  expect(read.decisions[0]!.candidates).toEqual([
+    { ref: "opencode/b", score: 9.5, picked: true },
+    { ref: "opencode/a", score: 7.25, picked: false },
+  ]);
+});
+
+test("writeBridge strips plaintext apiKey and recordDecisionToBridge redacts secrets in task", () => {
+  const s = readBridge();
+  s.settings = {
+    backend: { baseURL: "https://example.com/v1", apiKey: "sk-secret-1234567890", apiKeyEnv: "MY_KEY" },
+  };
+  writeBridge(s);
+  const after = readBridge();
+  expect((after.settings.backend as any).apiKey).toBeUndefined();
+  expect((after.settings.backend as any).apiKeyEnv).toBe("MY_KEY");
+
+  recordDecisionToBridge({
+    ts: 5,
+    sessionID: "ses_e",
+    model: "opencode/b",
+    probability: 0.8,
+    margin: 0.4,
+    reason: "ok",
+    backend: "systemone",
+    lane: "fixer",
+    task: "connect using api_key=supersecretvalue123456",
+    pickedPrice: 0,
+    defaultPrice: 3,
+  });
+  expect(readBridge().decisions[0]!.task).toContain("[redacted]");
+  expect(readBridge().decisions[0]!.task).not.toContain("supersecretvalue123456");
+});
+
+test("validateBackendUrl allows https and loopback http, rejects others", async () => {
+  const { validateBackendUrl } = await import("../src/pick");
+  expect(validateBackendUrl("https://api.typesafe.ai/v1")).toBe("https://api.typesafe.ai/v1");
+  expect(validateBackendUrl("http://localhost:8080/v1")).toBe("http://localhost:8080/v1");
+  expect(validateBackendUrl("http://127.0.0.1:8080/v1")).toBe("http://127.0.0.1:8080/v1");
+  expect(validateBackendUrl("http://169.254.169.254/latest")).toBeUndefined();
+  expect(validateBackendUrl("file:///etc/passwd")).toBeUndefined();
+  expect(validateBackendUrl("not-a-url")).toBeUndefined();
+});
+
 test("readBridge heals a corrupt file", () => {
   mkdirSync(bridgeDirectory(), { recursive: true });
   writeFileSync(bridgeFile(), "{not json");
